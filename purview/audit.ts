@@ -1,8 +1,10 @@
 import { z } from "npm:zod@4.3.6";
 import {
+  authMode,
   emitJson,
   PurviewGlobalArgsSchema,
   PurviewMethodContext,
+  pwshAvailableCheck,
   pwshJson,
   sanitizeInstanceName,
   warnIfAppOnlyEdiscovery,
@@ -13,8 +15,7 @@ const AffectedItemSchema = z
     subject: z.string().nullish(),
     internetMessageId: z.string().nullish(),
     parentFolder: z.string().nullish(),
-  })
-  .passthrough();
+  });
 
 const DeletionEventSchema = z
   .object({
@@ -25,8 +26,7 @@ const DeletionEventSchema = z
     client: z.string().nullish(),
     clientIp: z.string().nullish(),
     items: z.array(AffectedItemSchema),
-  })
-  .passthrough();
+  });
 
 const DeletionProfileSchema = z
   .object({
@@ -41,8 +41,7 @@ const DeletionProfileSchema = z
     // True when a search session hit the ReturnLargeSet ceiling, so events
     // beyond it were never returned. Narrow chunkDays and re-run.
     truncated: z.boolean().optional(),
-  })
-  .passthrough();
+  });
 
 const ChatThreadSchema = z
   .object({
@@ -56,8 +55,7 @@ const ChatThreadSchema = z
     eventCount: z.number(),
     byOperation: z.record(z.string(), z.number()),
     ambiguousUpdateCount: z.number(),
-  })
-  .passthrough();
+  });
 
 const PreviewItemSchema = z
   .object({
@@ -68,8 +66,7 @@ const PreviewItemSchema = z
     folder: z.string().nullish(),
     location: z.string().nullish(),
     fromRecoverableItems: z.boolean(),
-  })
-  .passthrough();
+  });
 
 const PreviewResultSchema = z
   .object({
@@ -79,9 +76,10 @@ const PreviewResultSchema = z
     recoverableItemCount: z.number(),
     // True at the service's ~1000-item preview cap: more items may exist.
     truncated: z.boolean().optional(),
+    // True when this run created the preview action (replacing any earlier one).
+    recreated: z.boolean().nullish(),
     items: z.array(PreviewItemSchema),
-  })
-  .passthrough();
+  });
 
 /** Service cap on items returned by a compliance-search Preview action. */
 const PREVIEW_ITEM_CAP = 1000;
@@ -145,7 +143,7 @@ interface RawRecord {
  */
 export const model = {
   type: "@dougschaefer/purview-audit",
-  version: "2026.10.08.1",
+  version: "2026.12.14.1",
   globalArguments: PurviewGlobalArgsSchema,
   upgrades: [
     {
@@ -158,6 +156,12 @@ export const model = {
       toVersion: "2026.10.08.1",
       description:
         "Audit search and preview poll fail loudly instead of returning empty results; truncated flags; UTC date window; globalArguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.14.1",
+      description:
+        "previewSearch replaces a stale _Preview action and fails on a Failed status or Errors; globalArguments unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -225,6 +229,18 @@ export const model = {
         },
         context: PurviewMethodContext,
       ) => {
+        context.logger.info(
+          "Sweeping the unified audit log for {count} principal(s): {principals}, {start} to {end} in {chunk}-day slices ({types}; exchange {mode} session)",
+          {
+            count: args.principals.length,
+            principals: args.principals.join(", "),
+            start: args.startDate,
+            end: args.endDate,
+            chunk: args.chunkDays,
+            types: args.recordTypes.join(", "),
+            mode: authMode(context.globalArgs),
+          },
+        );
         const start = Date.parse(args.startDate);
         const end = Date.parse(args.endDate);
         if (Number.isNaN(start) || Number.isNaN(end)) {
@@ -478,11 +494,30 @@ export const model = {
           .max(60)
           .default(20)
           .describe("How long to poll for the preview action to complete"),
+        reuseExisting: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Resume an existing <searchName>_Preview action (e.g. after a timeout) instead of replacing it. Leave false after re-running the search, or the earlier run's items come back.",
+          ),
       }),
       execute: async (
-        args: { searchName: string; timeoutMinutes: number },
+        args: {
+          searchName: string;
+          timeoutMinutes: number;
+          reuseExisting?: boolean;
+        },
         context: PurviewMethodContext,
       ) => {
+        context.logger.info(
+          "Previewing compliance search {search} (reuseExisting={reuse}; timeout {timeout} min; {mode} session)",
+          {
+            search: args.searchName,
+            reuse: args.reuseExisting ?? false,
+            timeout: args.timeoutMinutes,
+            mode: authMode(context.globalArgs),
+          },
+        );
         warnIfAppOnlyEdiscovery(
           context.globalArgs,
           context.logger,
@@ -492,10 +527,26 @@ export const model = {
           context.globalArgs,
           emitJson(
             `$name = $P.searchName + '_Preview'
+  # A preview action is a snapshot of the search run it was created from. If
+  # the search was re-run since, reusing it returns the earlier run's items,
+  # so it is removed and recreated unless the caller is resuming on purpose.
+  # Only "not found" counts as absent; any other lookup error stops the run.
   $existing = $null
-  try { $existing = Get-ComplianceSearchAction -Identity $name -ErrorAction Stop } catch {}
+  try {
+    $existing = Get-ComplianceSearchAction -Identity $name -ErrorAction Stop
+  } catch {
+    $reason = [string]$_.CategoryInfo.Reason
+    $msg = [string]$_.Exception.Message
+    if ($reason -notlike '*NotFound*' -and $msg -notmatch "couldn't be found|could not be found|not found") { throw }
+  }
+  $recreated = $false
+  if ($existing -and (-not $P.reuseExisting -or [string]$existing.Status -eq 'Failed')) {
+    Remove-ComplianceSearchAction -Identity $name -Confirm:$false -ErrorAction Stop
+    $existing = $null
+  }
   if (-not $existing) {
     New-ComplianceSearchAction -SearchName $P.searchName -Preview -ErrorAction Stop | Out-Null
+    $recreated = $true
   }
   $deadline = (Get-Date).AddMinutes([int]$P.timeoutMinutes)
   do {
@@ -503,13 +554,19 @@ export const model = {
     # -ErrorAction Stop: a failed poll must not leave $a null and fall through
     # to a zero-item result that reads as "nothing found".
     $a = Get-ComplianceSearchAction -Identity $name -Details -ErrorAction Stop
-  } while ($a.Status -ne 'Completed' -and (Get-Date) -lt $deadline)
+  } while ($a.Status -ne 'Completed' -and $a.Status -ne 'Failed' -and (Get-Date) -lt $deadline)
   [PSCustomObject]@{
-    Status  = [string]$a.Status
-    Results = [string]$a.Results
+    Status    = [string]$a.Status
+    Results   = [string]$a.Results
+    Errors    = [string]$a.Errors
+    Recreated = $recreated
   }`,
           ),
-          { searchName: args.searchName, timeoutMinutes: args.timeoutMinutes },
+          {
+            searchName: args.searchName,
+            timeoutMinutes: args.timeoutMinutes,
+            reuseExisting: args.reuseExisting ?? false,
+          },
           // Ordinary compliance session, NOT searchOnly. A search-only session
           // is scoped to running searches; New-ComplianceSearchAction -Preview
           // in one comes back as a bare remote 403, which reads like a missing
@@ -520,7 +577,16 @@ export const model = {
         const r = (Array.isArray(raw) ? raw[0] : raw) as {
           Status?: string;
           Results?: string;
+          Errors?: string;
+          Recreated?: boolean;
         } | null;
+        if (r?.Status === "Failed" || (r?.Errors ?? "").trim() !== "") {
+          throw new Error(
+            `Preview action for '${args.searchName}' ended with status ${
+              r?.Status || "unknown"
+            }${r?.Errors ? `: ${r.Errors}` : ""}. Nothing was recorded.`,
+          );
+        }
         if (r?.Status !== "Completed") {
           throw new Error(
             `Preview action for '${args.searchName}' did not complete within ${args.timeoutMinutes} minute(s) (status: ${
@@ -562,6 +628,7 @@ export const model = {
           itemCount: items.length,
           recoverableItemCount: recoverable,
           truncated: items.length >= PREVIEW_ITEM_CAP,
+          recreated: r?.Recreated ?? null,
           items,
         };
 
@@ -585,5 +652,9 @@ export const model = {
         };
       },
     },
+  },
+
+  checks: {
+    "pwsh-available": pwshAvailableCheck(["sweepActivity", "previewSearch"]),
   },
 };
