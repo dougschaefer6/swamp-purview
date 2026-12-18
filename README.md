@@ -10,7 +10,7 @@ produces a confidently wrong answer.
 
 Global Administrator maps to the Purview `OrganizationManagement` role group.
 That group carries Case Management, Compliance Search, Hold, and Search And
-Purge — but **not** Export, Preview, Review, RMS Decrypt, or Custodian.
+Purge, but **not** Export, Preview, Review, RMS Decrypt, or Custodian.
 `ComplianceAdministrator` is missing the same four. Only the `eDiscoveryManager`
 role group holds them.
 
@@ -21,8 +21,8 @@ capable of running an investigation. They are not.
 
 This model separates the two questions that get conflated:
 
-- `canSearch` — Compliance Search or Case Management
-- `canExport` — Export, RMS Decrypt, or Preview, i.e. whether evidence can
+- `canSearch`: Compliance Search or Case Management
+- `canExport`: Export, RMS Decrypt, or Preview, i.e. whether evidence can
   actually leave the tenant
 
 It also reports `isCaseAdmin`, the eDiscovery Administrator tier that can open
@@ -33,7 +33,7 @@ every case in the tenant including ones it was never assigned to.
 This model does not use the active `az login` session, unlike the rest of my
 Azure models. The Security & Compliance PowerShell endpoint
 (`ps.compliance.protection.outlook.com`) rejects tokens minted by the Azure
-CLI's first-party application regardless of which user holds them — a Global
+CLI's first-party application regardless of which user holds them; a Global
 Administrator gets the same `UnAuthorized` as an unprivileged account. So the
 model carries its own credential surface and shells out to
 `ExchangeOnlineManagement`.
@@ -74,13 +74,13 @@ and
 [Assign permissions in eDiscovery](https://learn.microsoft.com/purview/edisc-permissions).
 That splits this model's methods into two groups.
 
-**Role-group reads and writes — app-only is fine.** `syncRoleGroups`,
+**Role-group reads and writes: app-only is fine.** `syncRoleGroups`,
 `addRoleGroupMember` and `removeRoleGroupMember` use `Get-RoleGroup`,
 `Get-RoleGroupMember`, `Add-RoleGroupMember` and `Remove-RoleGroupMember`. These
 are RBAC cmdlets, not eDiscovery cmdlets, and the notice does not cover them.
 They run without any notice in app-only mode.
 
-**eDiscovery reads and actions — delegated sign-in, or best-effort app-only.**
+**eDiscovery reads and actions: delegated sign-in, or best-effort app-only.**
 `listCaseAdmins` (`Get-eDiscoveryCaseAdmin`), the case-admin half of
 `auditPrincipals`, `listCases` (`Get-ComplianceCase`), `placeCustodianHold`
 (`New-CaseHoldPolicy` / `New-CaseHoldRule`), `runComplianceSearch` and the audit
@@ -153,7 +153,7 @@ Install-Module ExchangeOnlineManagement -Scope CurrentUser
 ## A sharp edge worth knowing
 
 `Get-RoleGroupMember` in a Security & Compliance session has been seen to return
-members with **only** the display name populated — `PrimarySmtpAddress`,
+members with **only** the display name populated, while `PrimarySmtpAddress`,
 `WindowsLiveID`, and `ExternalDirectoryObjectId` all come back as empty strings.
 A UPN supplied by a caller therefore cannot be matched to role-group membership
 directly, and a display name can drift: an Exchange object keeps its `Name`
@@ -196,23 +196,31 @@ addresses.
 
 ## Methods
 
-- `syncRoleGroups` — every role group with its roles and membership, flagging
+The model has two halves. The RBAC methods read and change role-group
+membership, which is where export capability is actually granted or withheld,
+and the eDiscovery methods read the case-admin list and cases and act inside a
+case (holds, searches, previews). Results are stored as records, and the
+list-style reads (`syncRoleGroups`, `listCaseAdmins`, `listCases`) delete
+records for things that no longer exist, so the stored picture does not keep
+stale access around.
+
+- `syncRoleGroups`: every role group with its roles and membership, flagging
   which grant eDiscovery capability and which grant evidence egress. Fan-out:
   one session produces the whole picture. After a non-empty sweep, `roleGroup`
   records for role groups that no longer exist are deleted, so a removed group
   cannot keep reporting its old members.
-- `auditPrincipals` — per-principal capability, separating `canSearch` from
+- `auditPrincipals`: per-principal capability, separating `canSearch` from
   `canExport` and flagging `isCaseAdmin`. All three are nullable: `null` means
   unknown because a lookup failed, never "no". With `pruneOthers: true` the
   supplied principals are treated as the whole audit population and
   `principalAccess` records for anyone else (a departed user, say) are deleted;
   leave it off when auditing a subset.
-- `listCaseAdmins` — the eDiscovery Administrator list, each record tagged with
+- `listCaseAdmins`: the eDiscovery Administrator list, each record tagged with
   `authSupport`. Records for admins no longer listed are deleted.
-- `listCases` — every eDiscovery case as a `complianceCase` record (name,
+- `listCases`: every eDiscovery case as a `complianceCase` record (name,
   status, identity, `authSupport`), so a search or hold can use the exact case
   name. Records for cases no longer returned are deleted.
-- `placeCustodianHold` — a full-mailbox (or, if you insist, query-scoped)
+- `placeCustodianHold`: a full-mailbox (or, if you insist, query-scoped)
   preservation hold in a case, recorded as a `custodianHold` with the policy's
   enabled flag, locations and distribution status as `Get-CaseHoldPolicy`
   reports them right after creation. Re-running with the same name, mailboxes
@@ -262,18 +270,18 @@ addresses.
   earlier run can still be returned while it is being deleted. A re-run that
   finds the hold pending deletion is refused with a message to wait until it is
   gone, or to use a new `holdName`.
-- `runComplianceSearch` — create, start and poll a content search in a case, and
+- `runComplianceSearch`: create, start and poll a content search in a case, and
   write a `searchResult` with hit counts and size. An existing search of the same
   name is reused only if it belongs to the same case with the same query and
   mailboxes; otherwise the run fails, or with `updateExisting: true` the search is
   changed first. A timeout, a `Failed` status, or any reported `Errors` fail the
   run instead of logging a partial result.
-- `previewSearch` (audit model) — item-level metadata for a completed search. An
+- `previewSearch` (audit model): item-level metadata for a completed search. An
   existing `<search>_Preview` action is removed and recreated, because after the
   search is re-run it would still hold the earlier run's items; pass
   `reuseExisting: true` only to resume a preview that timed out. A `Failed`
   preview fails the run.
-- `addRoleGroupMember` / `removeRoleGroupMember` — grant or revoke. Use
+- `addRoleGroupMember` / `removeRoleGroupMember`: grant or revoke. Use
   `eDiscoveryManager` to grant the Export / Preview / Review / RMS Decrypt set
   that Global Administrator alone does not provide. Both are idempotent: adding
   an existing member or removing a non-member succeeds without a change. Each
@@ -287,17 +295,17 @@ check (PowerShell plus the ExchangeOnlineManagement module), on both models.
 ## Workflow
 
 `@dougschaefer/ediscovery-access-audit` captures both layers for a set of
-principals — directory roles (direct and group-inherited) from an
+principals: directory roles (direct and group-inherited) from an
 `@dougschaefer/azure-ad-user` instance, then role groups, per-principal
 capability, and case admins from this model.
 
 The workflow needs two model instances with these exact names, because its
 steps address them by name:
 
-- `entra-users` — an `@dougschaefer/azure-ad-user` instance (from the
+- `entra-users`: an `@dougschaefer/azure-ad-user` instance (from the
   `@dougschaefer/azure` extension, declared as a dependency in this manifest),
   used for its `auditDirectoryRoles` method.
-- `purview-rbac` — an `@dougschaefer/purview-rbac` instance from this
+- `purview-rbac`: an `@dougschaefer/purview-rbac` instance from this
   extension.
 
 ```bash
